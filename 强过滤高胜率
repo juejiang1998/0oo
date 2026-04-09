@@ -1,0 +1,1256 @@
+
+# =========================================================
+# 说明
+# =========================================================
+
+
+import os
+import json
+import time
+import math
+import hmac
+import base64
+import hashlib
+import asyncio
+import logging
+import random
+from dataclasses import dataclass
+from collections import deque
+from typing import Optional, List, Any
+
+import aiohttp
+import websockets
+from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
+from dotenv import load_dotenv
+
+
+# =========================================================
+# 基础配置
+# =========================================================
+load_dotenv()
+
+API_KEY = os.getenv("POLO_API_KEY", "").strip()
+API_SECRET = os.getenv("POLO_API_SECRET", "").strip()
+SYMBOL = os.getenv("SYMBOL", "ETH_USDT").strip().upper()
+ALLOW_BORROW = os.getenv("ALLOW_BORROW", "true").lower() == "true"
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+
+BASE_HTTP = "https://api.poloniex.com"
+WS_PUBLIC = "wss://ws.poloniex.com/ws/public"
+
+# 关键：
+# Poloniex 要求客户端主动发应用层 ping
+# 不使用 websockets 内建协议层 ping
+WS_PING_INTERVAL = None
+WS_PING_TIMEOUT = None
+WS_CLOSE_TIMEOUT = int(os.getenv("WS_CLOSE_TIMEOUT", "5"))
+
+# 应用层心跳：必须 < 30 秒
+WS_APP_PING_SEC = int(os.getenv("WS_APP_PING_SEC", "20"))
+
+# 如果这么久收不到任何消息，则主动重连
+WS_NO_MSG_RECONNECT_SEC = int(os.getenv("WS_NO_MSG_RECONNECT_SEC", "45"))
+
+# 行情新鲜度
+WS_STALE_MS = int(os.getenv("WS_STALE_MS", "4000"))
+
+# warmup bar 数量
+WS_WARMUP_BARS = int(os.getenv("WS_WARMUP_BARS", "12"))
+
+# 短断线保留历史
+WS_HISTORY_PRESERVE_MS = int(os.getenv("WS_HISTORY_PRESERVE_MS", "8000"))
+
+# 重连退避
+WS_BACKOFF_BASE = float(os.getenv("WS_BACKOFF_BASE", "1.5"))
+WS_BACKOFF_MAX = float(os.getenv("WS_BACKOFF_MAX", "20"))
+
+logging.basicConfig(
+    level=getattr(logging, LOG_LEVEL, logging.INFO),
+    format="%(asctime)s | %(levelname)s | %(message)s",
+)
+logger = logging.getLogger("ETH_SCALPER_V9")
+
+
+# =========================================================
+# 工具函数
+# =========================================================
+def now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def safe_float(v, default=0.0) -> float:
+    try:
+        return float(v)
+    except Exception:
+        return default
+
+
+def pct_change(a: float, b: float) -> float:
+    if a == 0:
+        return 0.0
+    return (b - a) / a
+
+
+def round_down(value: float, decimals: int) -> float:
+    factor = 10 ** decimals
+    return math.floor(value * factor) / factor
+
+
+# =========================================================
+# 数据结构
+# =========================================================
+@dataclass
+class TradeTick:
+    ts: int
+    price: float
+    qty: float
+    amount: float
+    taker_side: str
+
+
+@dataclass
+class SecondBar:
+    second_ts: int
+    open: float
+    high: float
+    low: float
+    close: float
+    total_amount: float
+    buy_amount: float
+    sell_amount: float
+
+    @property
+    def delta(self) -> float:
+        return self.buy_amount - self.sell_amount
+
+    @property
+    def buy_ratio(self) -> float:
+        if self.total_amount <= 0:
+            return 0.0
+        return self.buy_amount / self.total_amount
+
+
+@dataclass
+class PendingSetup:
+    setup_type: str
+    trigger_ts: int
+    breakout_price: float
+    local_high: float
+    mode: str
+
+
+@dataclass
+class Position:
+    qty: float
+    entry_price: float
+    entry_ts: int
+    mode: str
+    peak_price: float
+    planned_entry_price: float
+
+
+# =========================================================
+# REST API
+# =========================================================
+class PoloniexREST:
+    def __init__(self, api_key: str, api_secret: str):
+        self.api_key = api_key
+        self.api_secret = api_secret.encode()
+        self.session: Optional[aiohttp.ClientSession] = None
+
+    async def open(self):
+        if self.session is None:
+            timeout = aiohttp.ClientTimeout(total=10)
+            self.session = aiohttp.ClientSession(timeout=timeout)
+
+    async def close(self):
+        if self.session:
+            await self.session.close()
+            self.session = None
+
+    def _sign_headers(self, method: str, path: str, params=None, body=None):
+        method = method.upper()
+        ts = str(now_ms())
+
+        if params is None:
+            params = {}
+
+        if method == "GET":
+            sorted_items = sorted(params.items(), key=lambda x: x[0])
+            query = "&".join(
+                f"{k}={aiohttp.helpers.quote(str(v), safe='')}"
+                for k, v in sorted_items
+                if v is not None
+            )
+            request_string = f"{method}\n{path}\n{query}"
+        else:
+            if body is not None:
+                request_body = json.dumps(body, separators=(",", ":"))
+                payload = f"requestBody={request_body}&signTimestamp={ts}"
+            else:
+                payload = f"signTimestamp={ts}"
+            request_string = f"{method}\n{path}\n{payload}"
+
+        signature = base64.b64encode(
+            hmac.new(self.api_secret, request_string.encode(), hashlib.sha256).digest()
+        ).decode()
+
+        return {
+            "key": self.api_key,
+            "signatureMethod": "HmacSHA256",
+            "signatureVersion": "1",
+            "signTimestamp": ts,
+            "signature": signature,
+            "Content-Type": "application/json",
+        }
+
+    async def public_get(self, path: str, params=None):
+        await self.open()
+        url = BASE_HTTP + path
+        async with self.session.get(url, params=params) as resp:
+            txt = await resp.text()
+            if resp.status >= 400:
+                raise RuntimeError(f"GET {path} failed: {resp.status} {txt}")
+            return json.loads(txt)
+
+    async def private_get(self, path: str, params=None):
+        await self.open()
+        url = BASE_HTTP + path
+        headers = self._sign_headers("GET", path, params=params)
+        async with self.session.get(url, params=params, headers=headers) as resp:
+            txt = await resp.text()
+            if resp.status >= 400:
+                raise RuntimeError(f"GET {path} failed: {resp.status} {txt}")
+            return json.loads(txt)
+
+    async def private_post(self, path: str, body=None):
+        await self.open()
+        url = BASE_HTTP + path
+        headers = self._sign_headers("POST", path, body=body)
+        async with self.session.post(url, json=body or {}, headers=headers) as resp:
+            txt = await resp.text()
+            if resp.status >= 400:
+                raise RuntimeError(f"POST {path} failed: {resp.status} {txt}")
+            return json.loads(txt)
+
+    async def private_delete(self, path: str):
+        await self.open()
+        url = BASE_HTTP + path
+        headers = self._sign_headers("DELETE", path)
+        async with self.session.delete(url, headers=headers) as resp:
+            txt = await resp.text()
+            if resp.status >= 400:
+                raise RuntimeError(f"DELETE {path} failed: {resp.status} {txt}")
+            return json.loads(txt)
+
+    async def get_symbol_info(self, symbol: str):
+        return await self.public_get(f"/markets/{symbol}")
+
+    async def get_balances(self):
+        return await self.private_get("/accounts/balances", params={"accountType": "SPOT"})
+
+    async def create_order(self, body: dict):
+        return await self.private_post("/orders", body)
+
+    async def get_order(self, order_id: str):
+        return await self.private_get(f"/orders/{order_id}")
+
+    async def cancel_order(self, order_id: str):
+        return await self.private_delete(f"/orders/{order_id}")
+
+
+# =========================================================
+# 市场状态
+# =========================================================
+class MarketState:
+    def __init__(self):
+        self.best_bid = 0.0
+        self.best_ask = 0.0
+        self.bid_qty = 0.0
+        self.ask_qty = 0.0
+        self.last_trade_price = 0.0
+
+        self.trade_ticks: deque[TradeTick] = deque(maxlen=6000)
+        self.second_bars: deque[SecondBar] = deque(maxlen=120)
+
+        self._sec_bucket = None
+        self._sec_open = None
+        self._sec_high = None
+        self._sec_low = None
+        self._sec_close = None
+        self._sec_total_amount = 0.0
+        self._sec_buy_amount = 0.0
+        self._sec_sell_amount = 0.0
+
+        self.last_book_ts = 0
+        self.last_trade_ts = 0
+        self.last_any_msg_ts = 0
+        self.last_pong_ts = 0
+        self.ws_connected_at_ms = 0
+
+    def mark_ws_connected(self):
+        now = now_ms()
+        self.ws_connected_at_ms = now
+        self.last_any_msg_ts = now
+        self.last_pong_ts = now
+
+    def reset_live_only(self):
+        self.best_bid = 0.0
+        self.best_ask = 0.0
+        self.bid_qty = 0.0
+        self.ask_qty = 0.0
+        self.last_book_ts = 0
+        self.last_trade_ts = 0
+        self.last_any_msg_ts = 0
+        self.last_pong_ts = 0
+        self.ws_connected_at_ms = 0
+
+        self._sec_bucket = None
+        self._sec_open = None
+        self._sec_high = None
+        self._sec_low = None
+        self._sec_close = None
+        self._sec_total_amount = 0.0
+        self._sec_buy_amount = 0.0
+        self._sec_sell_amount = 0.0
+
+    def full_reset(self):
+        self.__init__()
+
+    def on_book(self, asks, bids):
+        now = now_ms()
+        self.last_book_ts = now
+        self.last_any_msg_ts = now
+
+        try:
+            if asks and isinstance(asks, list):
+                first_ask = asks[0]
+                if isinstance(first_ask, (list, tuple)) and len(first_ask) >= 2:
+                    self.best_ask = safe_float(first_ask[0])
+                    self.ask_qty = safe_float(first_ask[1])
+                elif isinstance(first_ask, dict):
+                    self.best_ask = safe_float(first_ask.get("price", 0))
+                    self.ask_qty = safe_float(first_ask.get("quantity", 0))
+
+            if bids and isinstance(bids, list):
+                first_bid = bids[0]
+                if isinstance(first_bid, (list, tuple)) and len(first_bid) >= 2:
+                    self.best_bid = safe_float(first_bid[0])
+                    self.bid_qty = safe_float(first_bid[1])
+                elif isinstance(first_bid, dict):
+                    self.best_bid = safe_float(first_bid.get("price", 0))
+                    self.bid_qty = safe_float(first_bid.get("quantity", 0))
+        except Exception as e:
+            logger.warning(f"解析book异常，已忽略: {e} | asks={asks} | bids={bids}")
+
+    def on_trade(self, trade: dict):
+        try:
+            ts = int(trade.get("ts", now_ms()))
+            price = safe_float(trade.get("price", 0))
+            qty = safe_float(trade.get("quantity", 0))
+            amount = safe_float(trade.get("amount", 0))
+            taker_side = str(trade.get("takerSide", "")).lower()
+
+            if price <= 0:
+                return
+
+            if amount <= 0 and qty > 0:
+                amount = qty * price
+
+            if taker_side not in ("buy", "sell"):
+                taker_side = "sell"
+
+            now = now_ms()
+            self.last_trade_ts = now
+            self.last_any_msg_ts = now
+
+            self.last_trade_price = price
+            self.trade_ticks.append(TradeTick(ts, price, qty, amount, taker_side))
+
+            sec = ts // 1000
+            if self._sec_bucket is None:
+                self._reset_bucket(sec, price)
+
+            if sec != self._sec_bucket:
+                bar = SecondBar(
+                    second_ts=self._sec_bucket,
+                    open=self._sec_open,
+                    high=self._sec_high,
+                    low=self._sec_low,
+                    close=self._sec_close,
+                    total_amount=self._sec_total_amount,
+                    buy_amount=self._sec_buy_amount,
+                    sell_amount=self._sec_sell_amount,
+                )
+                self.second_bars.append(bar)
+                self._reset_bucket(sec, price)
+
+            self._sec_high = max(self._sec_high, price)
+            self._sec_low = min(self._sec_low, price)
+            self._sec_close = price
+            self._sec_total_amount += amount
+
+            if taker_side == "buy":
+                self._sec_buy_amount += amount
+            else:
+                self._sec_sell_amount += amount
+        except Exception as e:
+            logger.warning(f"解析trade异常，已忽略: {e} | trade={trade}")
+
+    def _reset_bucket(self, sec: int, price: float):
+        self._sec_bucket = sec
+        self._sec_open = price
+        self._sec_high = price
+        self._sec_low = price
+        self._sec_close = price
+        self._sec_total_amount = 0.0
+        self._sec_buy_amount = 0.0
+        self._sec_sell_amount = 0.0
+
+    def ready(self) -> bool:
+        now = now_ms()
+        if self.best_bid <= 0 or self.best_ask <= 0:
+            return False
+        if len(self.second_bars) < WS_WARMUP_BARS:
+            return False
+        if self.last_book_ts <= 0 or self.last_trade_ts <= 0:
+            return False
+        if now - self.last_book_ts > WS_STALE_MS:
+            return False
+        if now - self.last_trade_ts > WS_STALE_MS:
+            return False
+        return True
+
+    def data_stale_reason(self) -> str:
+        now = now_ms()
+        if self.best_bid <= 0 or self.best_ask <= 0:
+            return "bidask_not_ready"
+        if len(self.second_bars) < WS_WARMUP_BARS:
+            return f"warmup_bars<{WS_WARMUP_BARS}"
+        if self.last_book_ts <= 0:
+            return "no_book"
+        if self.last_trade_ts <= 0:
+            return "no_trade"
+        if now - self.last_book_ts > WS_STALE_MS:
+            return f"book_stale>{WS_STALE_MS}ms"
+        if now - self.last_trade_ts > WS_STALE_MS:
+            return f"trade_stale>{WS_STALE_MS}ms"
+        return "ok"
+
+    def mid_price(self) -> float:
+        if self.best_bid > 0 and self.best_ask > 0:
+            return (self.best_bid + self.best_ask) / 2
+        return self.last_trade_price
+
+    def recent_bars(self, n: int) -> List[SecondBar]:
+        bars = list(self.second_bars)
+        if len(bars) < n:
+            return bars
+        return bars[-n:]
+
+    def sec_amplitude(self, n: int) -> float:
+        bars = self.recent_bars(n)
+        if not bars:
+            return 0.0
+        high = max(b.high for b in bars)
+        low = min(b.low for b in bars)
+        mid = (high + low) / 2 if high and low else 0
+        if mid == 0:
+            return 0.0
+        return (high - low) / mid
+
+    def sec_return(self, n: int) -> float:
+        bars = self.recent_bars(n)
+        if len(bars) < 2:
+            return 0.0
+        return pct_change(bars[0].open, bars[-1].close)
+
+    def volume_multiple(self, lookback: int = 20, current_window: int = 3) -> float:
+        bars = list(self.second_bars)
+        if len(bars) < lookback + current_window:
+            return 0.0
+
+        current = bars[-current_window:]
+        hist = bars[-(lookback + current_window):-current_window]
+
+        cur_avg = sum(b.total_amount for b in current) / len(current)
+        hist_avg = sum(b.total_amount for b in hist) / len(hist) if hist else 0.0
+
+        if hist_avg <= 0:
+            return 0.0
+        return cur_avg / hist_avg
+
+    def active_buy_enhancing(self) -> bool:
+        bars = self.recent_bars(2)
+        if len(bars) < 2:
+            return False
+        return (
+            bars[-2].delta > 0
+            and bars[-1].delta > bars[-2].delta
+            and bars[-1].buy_ratio > 0.55
+        )
+
+    def local_high_last_5s(self) -> float:
+        bars = self.recent_bars(5)
+        if not bars:
+            return 0.0
+        return max(b.high for b in bars)
+
+    def compression_ok(self) -> bool:
+        bars = self.recent_bars(3)
+        if len(bars) < 3:
+            return False
+        sample = bars[-3:]
+        high = max(b.high for b in sample)
+        low = min(b.low for b in sample)
+        mid = (high + low) / 2 if high and low else 0
+        if mid == 0:
+            return False
+        return ((high - low) / mid) <= 0.00025
+
+    def ultra_mode(self) -> bool:
+        bars = self.recent_bars(3)
+        if len(bars) < 3:
+            return False
+
+        amp = self.sec_amplitude(3)
+        vol_mul = self.volume_multiple(20, 3)
+
+        bullish_two = (
+            bars[-2].close > bars[-2].open and
+            bars[-1].close > bars[-1].open
+        )
+
+        body1 = abs(bars[-2].close - bars[-2].open)
+        body2 = abs(bars[-1].close - bars[-1].open)
+        strength_up = bars[-1].total_amount >= bars[-2].total_amount or body2 >= body1
+
+        return amp >= 0.0011 and vol_mul >= 2.3 and bullish_two and strength_up
+
+    def weak_inverse_allowed(self) -> bool:
+        r20 = self.sec_return(20)
+        return -0.0003 <= r20 < 0
+
+    def trend_ok_for_a(self) -> bool:
+        r20 = self.sec_return(20)
+        return r20 > 0 or self.weak_inverse_allowed()
+
+    def trend_ok_for_b(self) -> bool:
+        return self.sec_return(20) > 0
+
+    def fast_confirm_ok(self, breakout_price: float) -> bool:
+        start_cut = now_ms() - 400
+        ticks = [t for t in self.trade_ticks if t.ts >= start_cut]
+        if len(ticks) < 2:
+            return False
+
+        start_p = ticks[0].price
+        end_p = ticks[-1].price
+        fast_up = pct_change(start_p, end_p) >= 0.00018
+
+        buy_amount = sum(t.amount for t in ticks if t.taker_side == "buy")
+        sell_amount = sum(t.amount for t in ticks if t.taker_side == "sell")
+        total = buy_amount + sell_amount
+
+        delta_pos = buy_amount > sell_amount
+        active_buy = (buy_amount / total) >= 0.55 if total > 0 else False
+
+        min_p = min(t.price for t in ticks)
+        pullback_ok = pct_change(breakout_price, min_p) >= -0.00010
+        not_reject = ticks[-1].price >= breakout_price
+
+        return fast_up and delta_pos and active_buy and pullback_ok and not_reject
+
+
+# =========================================================
+# 策略主程序
+# =========================================================
+class ETHMicroScalperV9:
+    def __init__(self):
+        self.rest = PoloniexREST(API_KEY, API_SECRET)
+        self.market = MarketState()
+
+        self.price_scale = 4
+        self.qty_scale = 4
+        self.min_qty = 0.001
+        self.min_amount = 5.0
+        self.tick_size = 0.0001
+
+        self.state = "IDLE"
+        self.pending_setup: Optional[PendingSetup] = None
+        self.position: Optional[Position] = None
+
+        self.entry_times_normal = deque(maxlen=30)
+        self.entry_times_ultra = deque(maxlen=30)
+        self.same_direction_entries = deque(maxlen=2)
+
+        self.cooldown_until_ms = 0
+        self.consecutive_losses = 0
+        self.disable_ultra = False
+        self.halt_trading = False
+
+        self.realized_pnl_usdt = 0.0
+        self.last_status_log = 0
+
+        self.ws_reconnect_count = 0
+        self.last_disconnect_ms = 0
+        self._consecutive_ws_failures = 0
+
+    def reset_market_state(self):
+        now = now_ms()
+        if self.last_disconnect_ms > 0 and (now - self.last_disconnect_ms) <= WS_HISTORY_PRESERVE_MS:
+            logger.info("短断线重连：保留历史bars/ticks，仅重置实时状态")
+            self.market.reset_live_only()
+        else:
+            logger.info("长断线或首次连接：完全重置市场状态")
+            self.market.full_reset()
+
+        self.pending_setup = None
+        if self.position is None:
+            self.state = "WARMUP"
+
+    async def initialize(self):
+        if not API_KEY or not API_SECRET:
+            raise RuntimeError("请先在 .env 填写 POLO_API_KEY 和 POLO_API_SECRET")
+
+        logger.info("初始化开始...")
+        symbol_info = await self.rest.get_symbol_info(SYMBOL)
+        logger.info(f"symbol_info raw: {symbol_info}")
+
+        if isinstance(symbol_info, list):
+            if not symbol_info:
+                raise RuntimeError(f"/markets/{SYMBOL} 返回了空列表")
+
+            info = None
+            for item in symbol_info:
+                if isinstance(item, dict) and str(item.get("symbol", "")).upper() == SYMBOL:
+                    info = item
+                    break
+
+            if info is None:
+                info = symbol_info[0]
+
+        elif isinstance(symbol_info, dict):
+            info = symbol_info
+        else:
+            raise RuntimeError(f"/markets/{SYMBOL} 返回了未知格式: {type(symbol_info)}")
+
+        # 兼容你原来的默认逻辑；如果接口字段位置不同，就继续用默认值
+        self.price_scale = int(info.get("priceScale", 4))
+        self.qty_scale = int(info.get("quantityScale", 4))
+        self.min_qty = safe_float(info.get("minQuantity", 0.001), 0.001)
+        self.min_amount = safe_float(info.get("minAmount", 5.0), 5.0)
+        self.tick_size = 10 ** (-self.price_scale)
+
+        logger.info(
+            f"交易对={SYMBOL} | price_scale={self.price_scale} | qty_scale={self.qty_scale} "
+            f"| min_qty={self.min_qty} | min_amount={self.min_amount} | tick_size={self.tick_size}"
+        )
+
+    def next_backoff_seconds(self) -> float:
+        n = max(0, self._consecutive_ws_failures - 1)
+        wait = min(WS_BACKOFF_MAX, WS_BACKOFF_BASE * (2 ** n))
+        jitter = random.uniform(0, min(1.0, wait * 0.2))
+        return wait + jitter
+
+    async def ws_app_heartbeat_loop(self, ws):
+        while True:
+            await asyncio.sleep(WS_APP_PING_SEC)
+            payload = {"event": "ping"}
+            await ws.send(json.dumps(payload))
+            logger.debug(f"已发送应用层ping: {payload}")
+
+    async def handle_ws_raw_message(self, raw: Any):
+        if isinstance(raw, bytes):
+            try:
+                raw = raw.decode("utf-8", errors="ignore")
+            except Exception:
+                logger.warning("收到无法解码的二进制消息，已忽略")
+                return
+
+        try:
+            msg = json.loads(raw)
+        except json.JSONDecodeError:
+            logger.warning(f"收到非JSON消息，已忽略: {raw}")
+            return
+
+        if not isinstance(msg, dict):
+            logger.debug(f"收到非dict消息，已忽略: {msg}")
+            return
+
+        self.market.last_any_msg_ts = now_ms()
+
+        event = str(msg.get("event", "")).lower()
+        if event:
+            if event == "pong":
+                self.market.last_pong_ts = now_ms()
+                logger.debug(f"ws event=pong | msg={msg}")
+                return
+
+            logger.info(f"ws event={event} | msg={msg}")
+            if event == "error":
+                raise RuntimeError(f"交易所返回error事件: {msg}")
+            return
+
+        channel = msg.get("channel")
+        data = msg.get("data", [])
+
+        if channel == "book":
+            if isinstance(data, list):
+                for item in data:
+                    if isinstance(item, dict) and str(item.get("symbol", "")).upper() == SYMBOL:
+                        self.market.on_book(item.get("asks", []), item.get("bids", []))
+            elif isinstance(data, dict):
+                if str(data.get("symbol", "")).upper() == SYMBOL:
+                    self.market.on_book(data.get("asks", []), data.get("bids", []))
+
+        elif channel == "trades":
+            if isinstance(data, list):
+                for item in data:
+                    if isinstance(item, dict) and str(item.get("symbol", "")).upper() == SYMBOL:
+                        self.market.on_trade(item)
+            elif isinstance(data, dict):
+                if str(data.get("symbol", "")).upper() == SYMBOL:
+                    self.market.on_trade(data)
+
+    async def ws_public_loop(self):
+        while True:
+            heartbeat_task = None
+            try:
+                self.ws_reconnect_count += 1
+                self.reset_market_state()
+
+                logger.info(
+                    f"连接 public websocket... reconnect_count={self.ws_reconnect_count} "
+                    f"| consecutive_failures={self._consecutive_ws_failures}"
+                )
+
+                async with websockets.connect(
+                    WS_PUBLIC,
+                    ping_interval=WS_PING_INTERVAL,
+                    ping_timeout=WS_PING_TIMEOUT,
+                    close_timeout=WS_CLOSE_TIMEOUT,
+                    max_queue=2000,
+                    open_timeout=15,
+                ) as ws:
+                    self.market.mark_ws_connected()
+
+                    sub_msg = {
+                        "event": "subscribe",
+                        "channel": ["trades", "book"],
+                        "symbols": [SYMBOL],
+                        "depth": 5,
+                    }
+                    await ws.send(json.dumps(sub_msg))
+                    logger.info(f"已发送订阅请求: {sub_msg}")
+
+                    heartbeat_task = asyncio.create_task(self.ws_app_heartbeat_loop(ws))
+                    self._consecutive_ws_failures = 0
+
+                    while True:
+                        try:
+                            raw = await asyncio.wait_for(
+                                ws.recv(),
+                                timeout=WS_NO_MSG_RECONNECT_SEC
+                            )
+                            await self.handle_ws_raw_message(raw)
+
+                        except asyncio.TimeoutError:
+                            silence_ms = now_ms() - self.market.last_any_msg_ts
+                            raise RuntimeError(
+                                f"超过 {WS_NO_MSG_RECONNECT_SEC}s 未收到任何消息，主动重连 | "
+                                f"silence_ms={silence_ms}"
+                            )
+
+            except ConnectionClosedError as e:
+                self.last_disconnect_ms = now_ms()
+                self._consecutive_ws_failures += 1
+                backoff = self.next_backoff_seconds()
+                logger.warning(f"WebSocket异常断开，{backoff:.2f}秒后重连: {e}")
+                await asyncio.sleep(backoff)
+
+            except ConnectionClosedOK as e:
+                self.last_disconnect_ms = now_ms()
+                self._consecutive_ws_failures += 1
+                backoff = self.next_backoff_seconds()
+                logger.warning(f"WebSocket正常关闭，{backoff:.2f}秒后重连: {e}")
+                await asyncio.sleep(backoff)
+
+            except OSError as e:
+                self.last_disconnect_ms = now_ms()
+                self._consecutive_ws_failures += 1
+                backoff = self.next_backoff_seconds()
+                logger.warning(f"网络层异常，{backoff:.2f}秒后重连: {e}")
+                await asyncio.sleep(backoff)
+
+            except Exception as e:
+                self.last_disconnect_ms = now_ms()
+                self._consecutive_ws_failures += 1
+                backoff = self.next_backoff_seconds()
+                logger.warning(f"WebSocket循环异常，{backoff:.2f}秒后重连: {e}")
+                await asyncio.sleep(backoff)
+
+            finally:
+                if heartbeat_task:
+                    heartbeat_task.cancel()
+                    try:
+                        await heartbeat_task
+                    except asyncio.CancelledError:
+                        pass
+
+    def clean_old_freq_records(self):
+        cutoff = now_ms() - 60_000
+        while self.entry_times_normal and self.entry_times_normal[0] < cutoff:
+            self.entry_times_normal.popleft()
+        while self.entry_times_ultra and self.entry_times_ultra[0] < cutoff:
+            self.entry_times_ultra.popleft()
+
+    def can_trade_now(self) -> bool:
+        if self.halt_trading:
+            return False
+        if now_ms() < self.cooldown_until_ms:
+            return False
+        if self.position is not None:
+            return False
+        if not self.market.ready():
+            return False
+        return True
+
+    def env_filter_ok(self) -> bool:
+        amp_5s = self.market.sec_amplitude(5)
+        up_3s = self.market.sec_return(3)
+        active_buy_enhance = self.market.active_buy_enhancing()
+        vol_mul = self.market.volume_multiple(20, 3)
+
+        candidate = (
+            amp_5s >= 0.0007
+            or up_3s >= 0.0004
+            or active_buy_enhance
+        )
+
+        return candidate and vol_mul >= 1.8
+
+    def detect_setup(self) -> Optional[PendingSetup]:
+        if not self.market.ready():
+            return None
+
+        if not self.env_filter_ok():
+            return None
+
+        current_price = self.market.mid_price()
+        local_high = self.market.local_high_last_5s()
+        if current_price <= 0 or local_high <= 0:
+            return None
+
+        mode = "ULTRA" if (not self.disable_ultra and self.market.ultra_mode()) else "NORMAL"
+
+        breakout_threshold = local_high * (1 + 0.00002)
+        if current_price >= breakout_threshold and self.market.compression_ok() and self.market.trend_ok_for_a():
+            dist_breakout = pct_change(local_high, current_price)
+            if 0 <= dist_breakout <= 0.00028:
+                return PendingSetup(
+                    setup_type="A",
+                    trigger_ts=now_ms(),
+                    breakout_price=current_price,
+                    local_high=local_high,
+                    mode=mode,
+                )
+
+        recent_prices = [t.price for t in self.market.trade_ticks if t.ts >= now_ms() - 5000]
+        if len(recent_prices) >= 5 and self.market.trend_ok_for_b():
+            recent_high = max(recent_prices)
+            recent_low = min(recent_prices)
+            if recent_high > 0:
+                pullback = (recent_high - current_price) / recent_high
+                if 0 < pullback <= 0.00012:
+                    if current_price > (recent_low + (recent_high - recent_low) * 0.65):
+                        return PendingSetup(
+                            setup_type="B",
+                            trigger_ts=now_ms(),
+                            breakout_price=current_price,
+                            local_high=recent_high,
+                            mode=mode,
+                        )
+
+        return None
+
+    def frequency_ok(self, mode: str) -> bool:
+        self.clean_old_freq_records()
+
+        if mode == "NORMAL":
+            return len(self.entry_times_normal) < 4
+        if mode == "ULTRA":
+            return len(self.entry_times_ultra) < 6
+        return False
+
+    async def get_available_usdt(self) -> float:
+        balances = await self.rest.get_balances()
+
+        if isinstance(balances, list):
+            for account in balances:
+                for b in account.get("balances", []):
+                    if str(b.get("currency", "")).upper() == "USDT":
+                        return max(0.0, safe_float(b.get("available", 0)))
+        elif isinstance(balances, dict):
+            for b in balances.get("balances", []):
+                if str(b.get("currency", "")).upper() == "USDT":
+                    return max(0.0, safe_float(b.get("available", 0)))
+
+        return 0.0
+
+    def mode_position_ratio(self, setup: PendingSetup) -> float:
+        if setup.mode == "ULTRA":
+            return 0.40
+        if setup.setup_type == "A":
+            return 0.35
+        return 0.30
+
+    async def enter_position(self, setup: PendingSetup):
+        if not self.market.ready():
+            logger.info(f"行情未就绪，放弃开仓 | reason={self.market.data_stale_reason()}")
+            return
+
+        if not self.frequency_ok(setup.mode):
+            logger.info(f"{setup.mode} 频率超限，跳过")
+            return
+
+        same_dir_recent = [x for x in self.same_direction_entries if now_ms() - x < 15_000]
+        if len(same_dir_recent) >= 2:
+            logger.info("同方向连续追击达到上限，跳过")
+            return
+
+        available_usdt = await self.get_available_usdt()
+        if available_usdt < self.min_amount:
+            logger.warning("USDT 可用余额不足")
+            return
+
+        ratio = self.mode_position_ratio(setup)
+        quote_to_use = available_usdt * ratio
+
+        if quote_to_use < self.min_amount:
+            logger.warning("下单金额低于最小门槛")
+            return
+
+        ask = self.market.best_ask
+        if ask <= 0:
+            logger.warning("best_ask 无效，放弃开仓")
+            return
+
+        entry_price = ask + (2 * self.tick_size if setup.mode == "ULTRA" else 1 * self.tick_size)
+        entry_price = round(entry_price, self.price_scale)
+
+        qty = round_down(quote_to_use / entry_price, self.qty_scale)
+        if qty < self.min_qty:
+            logger.warning("下单数量低于最小数量")
+            return
+
+        body = {
+            "symbol": SYMBOL,
+            "side": "BUY",
+            "type": "LIMIT",
+            "timeInForce": "GTC",
+            "price": f"{entry_price:.{self.price_scale}f}",
+            "quantity": f"{qty:.{self.qty_scale}f}",
+            "allowBorrow": ALLOW_BORROW,
+        }
+
+        logger.info(
+            f"准备开仓 | mode={setup.mode} | setup={setup.setup_type} "
+            f"| price={entry_price} | qty={qty}"
+        )
+
+        res = await self.rest.create_order(body)
+        order_id = str(res["id"])
+
+        placed_ts = now_ms()
+        fill_qty = 0.0
+        fill_amount = 0.0
+        state = "NEW"
+
+        while now_ms() - placed_ts <= 350:
+            detail = await self.rest.get_order(order_id)
+            state = detail.get("state", "NEW")
+            fill_qty = safe_float(detail.get("filledQuantity", 0))
+            fill_amount = safe_float(detail.get("filledAmount", 0))
+
+            if state == "FILLED":
+                break
+
+            if now_ms() - placed_ts > 220 and fill_qty <= 0:
+                break
+
+            await asyncio.sleep(0.05)
+
+        if state != "FILLED":
+            try:
+                await self.rest.cancel_order(order_id)
+            except Exception:
+                pass
+
+        if fill_qty <= 0:
+            logger.info("开仓未成交，已放弃")
+            return
+
+        avg_fill = fill_amount / fill_qty if fill_qty > 0 else entry_price
+
+        self.position = Position(
+            qty=fill_qty,
+            entry_price=avg_fill,
+            entry_ts=now_ms(),
+            mode=setup.mode,
+            peak_price=avg_fill,
+            planned_entry_price=entry_price,
+        )
+
+        if setup.mode == "NORMAL":
+            self.entry_times_normal.append(now_ms())
+        else:
+            self.entry_times_ultra.append(now_ms())
+
+        self.same_direction_entries.append(now_ms())
+        self.state = "MICRO_MONITOR"
+
+        logger.info(
+            f"已开仓 | qty={fill_qty:.{self.qty_scale}f} | entry={avg_fill:.{self.price_scale}f}"
+        )
+
+    async def exit_position(self, reason: str):
+        if not self.position:
+            return
+
+        pos = self.position
+        bid = self.market.best_bid if self.market.best_bid > 0 else self.market.last_trade_price
+        if bid <= 0:
+            logger.warning("无法获取卖出价格，跳过平仓")
+            return
+
+        sell_price = max(self.tick_size, bid - self.tick_size)
+        sell_price = round(sell_price, self.price_scale)
+
+        qty = round_down(pos.qty, self.qty_scale)
+        if qty < self.min_qty:
+            logger.warning("平仓数量低于最小数量")
+            self.position = None
+            return
+
+        body = {
+            "symbol": SYMBOL,
+            "side": "SELL",
+            "type": "LIMIT",
+            "timeInForce": "GTC",
+            "price": f"{sell_price:.{self.price_scale}f}",
+            "quantity": f"{qty:.{self.qty_scale}f}",
+            "allowBorrow": False,
+        }
+
+        logger.info(f"准备平仓 | reason={reason} | price={sell_price} | qty={qty}")
+        res = await self.rest.create_order(body)
+        order_id = str(res["id"])
+
+        placed_ts = now_ms()
+        fill_qty = 0.0
+        fill_amount = 0.0
+        state = "NEW"
+
+        while now_ms() - placed_ts <= 300:
+            detail = await self.rest.get_order(order_id)
+            state = detail.get("state", "NEW")
+            fill_qty = safe_float(detail.get("filledQuantity", 0))
+            fill_amount = safe_float(detail.get("filledAmount", 0))
+
+            if state == "FILLED":
+                break
+
+            await asyncio.sleep(0.05)
+
+        if state != "FILLED":
+            try:
+                await self.rest.cancel_order(order_id)
+            except Exception:
+                pass
+
+        if fill_qty <= 0:
+            logger.warning("平仓未成交，持仓保持原样")
+            return
+
+        exit_avg = fill_amount / fill_qty if fill_qty > 0 else sell_price
+        pnl = (exit_avg - pos.entry_price) * fill_qty
+        self.realized_pnl_usdt += pnl
+
+        logger.info(
+            f"平仓完成 | reason={reason} | entry={pos.entry_price:.{self.price_scale}f} "
+            f"| exit={exit_avg:.{self.price_scale}f} | qty={fill_qty:.{self.qty_scale}f} "
+            f"| pnl={pnl:.6f} USDT"
+        )
+
+        if pnl < 0:
+            self.consecutive_losses += 1
+        else:
+            self.consecutive_losses = 0
+
+        if self.consecutive_losses == 2:
+            self.cooldown_until_ms = max(self.cooldown_until_ms, now_ms() + 30_000)
+            logger.warning("连续亏损2单，暂停30秒")
+        elif self.consecutive_losses == 3:
+            self.cooldown_until_ms = max(self.cooldown_until_ms, now_ms() + 120_000)
+            logger.warning("连续亏损3单，暂停2分钟")
+        elif self.consecutive_losses >= 5:
+            self.halt_trading = True
+            logger.error("连续亏损5单，当天停止")
+
+        self.position = None
+        self.pending_setup = None
+        self.state = "COOLDOWN"
+        self.cooldown_until_ms = max(self.cooldown_until_ms, now_ms() + 600)
+
+    async def monitor_position(self):
+        if not self.position:
+            return
+
+        if not self.market.ready():
+            logger.warning(f"持仓期间行情不新鲜，保护性平仓 | reason={self.market.data_stale_reason()}")
+            await self.exit_position("行情陈旧保护退出")
+            return
+
+        pos = self.position
+        mid = self.market.mid_price()
+        if mid <= 0:
+            return
+
+        pos.peak_price = max(pos.peak_price, mid)
+
+        held_ms = now_ms() - pos.entry_ts
+        pnl_pct = pct_change(pos.entry_price, mid)
+
+        if held_ms >= 1500 and pos.peak_price <= pos.entry_price * (1 + 0.00001):
+            await self.exit_position("1.5秒无推进")
+            return
+
+        if held_ms >= 2000 and pos.peak_price < pos.entry_price * (1 + 0.00010):
+            await self.exit_position("2秒未到+0.010%")
+            return
+
+        if pos.mode == "ULTRA":
+            if held_ms >= 1500:
+                await self.exit_position("ULTRA时间止损1.5秒")
+                return
+        else:
+            if held_ms >= 3000:
+                await self.exit_position("NORMAL时间止损3秒")
+                return
+
+        if held_ms <= 1000 and mid < pos.entry_price * (1 - 0.00010):
+            await self.exit_position("首秒失守")
+            return
+
+        if pos.mode == "ULTRA":
+            if pnl_pct <= -0.00018:
+                await self.exit_position("ULTRA止损-0.018%")
+                return
+            if pnl_pct >= 0.00030:
+                await self.exit_position("ULTRA强平+0.030%")
+                return
+            if pnl_pct >= 0.00020:
+                await self.exit_position("ULTRA止盈+0.020%")
+                return
+        else:
+            if pnl_pct <= -0.00022:
+                await self.exit_position("NORMAL止损-0.022%")
+                return
+            if pnl_pct >= 0.00032:
+                await self.exit_position("NORMAL强平+0.032%")
+                return
+            if pnl_pct >= 0.00022:
+                await self.exit_position("NORMAL止盈+0.022%")
+                return
+
+    async def strategy_loop(self):
+        while True:
+            try:
+                await asyncio.sleep(0.05)
+
+                if now_ms() - self.last_status_log > 5000:
+                    self.last_status_log = now_ms()
+                    logger.info(
+                        f"state={self.state} | bid={self.market.best_bid:.{self.price_scale}f} "
+                        f"| ask={self.market.best_ask:.{self.price_scale}f} "
+                        f"| pos={'YES' if self.position else 'NO'} "
+                        f"| pnl={self.realized_pnl_usdt:.6f} "
+                        f"| ultra={'ON' if not self.disable_ultra else 'OFF'} "
+                        f"| halt={self.halt_trading} "
+                        f"| ready={self.market.ready()} "
+                        f"| ready_reason={self.market.data_stale_reason()} "
+                        f"| ws_reconnects={self.ws_reconnect_count}"
+                    )
+
+                if self.position:
+                    await self.monitor_position()
+                    continue
+
+                if not self.market.ready():
+                    self.state = "WARMUP"
+                    continue
+
+                if not self.can_trade_now():
+                    if now_ms() < self.cooldown_until_ms:
+                        self.state = "COOLDOWN"
+                    continue
+
+                self.state = "SCAN"
+
+                setup = self.detect_setup()
+                if not setup:
+                    continue
+
+                self.pending_setup = setup
+                self.state = "TRIGGER"
+
+                await asyncio.sleep(0.25)
+
+                if not self.market.ready():
+                    logger.info(f"TRIGGER后行情变陈旧，放弃 | reason={self.market.data_stale_reason()}")
+                    self.pending_setup = None
+                    self.state = "WARMUP"
+                    continue
+
+                self.state = "FAST_CONFIRM"
+                if not self.market.fast_confirm_ok(setup.breakout_price):
+                    logger.info("快确认失败，放弃")
+                    self.pending_setup = None
+                    self.state = "SCAN"
+                    continue
+
+                if not self.market.ready():
+                    logger.info(f"FAST_CONFIRM后行情变陈旧，放弃 | reason={self.market.data_stale_reason()}")
+                    self.pending_setup = None
+                    self.state = "WARMUP"
+                    continue
+
+                self.state = "ENTER"
+                await self.enter_position(setup)
+
+            except Exception as e:
+                logger.exception(f"策略循环异常: {e}")
+                await asyncio.sleep(1)
+
+    async def run(self):
+        await self.initialize()
+        await asyncio.gather(
+            self.ws_public_loop(),
+            self.strategy_loop(),
+        )
+
+
+# =========================================================
+# 主程序入口
+# =========================================================
+async def main():
+    bot = ETHMicroScalperV9()
+    try:
+        await bot.run()
+    finally:
+        await bot.rest.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
